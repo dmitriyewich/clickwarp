@@ -1,0 +1,68 @@
+name: Build clickwarp Win32
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-release-win32.yml'
+      - 'clickwarp.sln'
+      - 'clickwarp.vcxproj'
+      - 'source/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          vs-version: '[18.0,19.0)'
+
+      - name: Build Release Win32
+        shell: pwsh
+        run: msbuild '.\clickwarp.vcxproj' /t:Build /p:Configuration=Release /p:Platform=Win32 /m
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clickwarp-release-win32
+          path: build/Release/clickwarp.asi
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  publish_release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download workflow artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clickwarp-release-win32
+          path: release
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@bf086daee56da7ada83549cda7cd1bdfa0780815 # v3.0.5
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: release/clickwarp.asi
+          fail_on_unmatched_files: true
+          overwrite_files: false
