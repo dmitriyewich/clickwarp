@@ -23,18 +23,17 @@ namespace {
 
 using namespace gta;
 
+enum class Landing : std::uint8_t { None, Direct, Probed };
+
 struct Target {
     Vec3 point;
     Vec3 normal;
     Entity* vehicle;
-    bool ground;
+    Landing landing;
 };
 
-struct Seat {
-    int door = -1;
-    bool driver = false;
-    explicit operator bool() const { return driver || door >= 0; }
-};
+constexpr int kNoSeat = -2;
+constexpr int kDriverSeat = -1;
 
 struct Ray {
     Vec3 origin;
@@ -66,7 +65,7 @@ float Clamp(float value, float low, float high) {
 }
 
 bool GameplayOwnsMouse() {
-    // SA:MP disables the mouse mapping or the GTA camera update in its cursor modes.
+    // SA:MP disables the mouse mapping or GTA cursor recentering in its cursor modes.
     const auto window = Global<HWND>(0xC8CF88);
     return Global<int>(0xC8D4C0) == 9
         && !Global<bool>(0xBA67A4) && !Global<bool>(0xB7CB49) && !Global<bool>(0xB7CB48)
@@ -76,7 +75,7 @@ bool GameplayOwnsMouse() {
         && window && window == GetForegroundWindow() && !IsIconic(window);
 }
 
-bool CameraRay(RwCamera* camera, Vec2 cursor, Ray& ray, float& depth) {
+bool CameraRay(RwCamera* camera, const Vec2& cursor, Ray& ray, float& depth) {
     if (!camera || Field<int>(camera, 0x14) != 1) return false;
     auto* frame = Field<RwFrame*>(camera, 0x04);
     if (!frame) return false;
@@ -97,60 +96,70 @@ float CollisionRadius(Entity* entity) {
     return model ? Clamp(Field<float>(model, 0x24), 0.6f, 20.0f) : 1.0f;
 }
 
-Target Aim(RwCamera* camera, Vec2 cursor, Entity* self, Entity* ownVehicle) {
+void Aim(RwCamera* camera, const Vec2& cursor, Entity* ped, Entity* ownVehicle, Target& target) {
+    // Geometry is valid only when there is ground or a vehicle hit.
+    target.vehicle = nullptr;
+    target.landing = Landing::None;
     Ray ray;
     float depth;
-    if (!CameraRay(camera, cursor, ray, depth)) return {};
+    if (!CameraRay(camera, cursor, ray, depth)) return;
 
     struct IgnoreSelf {
         Entity*& slot = Global<Entity*>(0xB7CD68);
         Entity* previous = slot;
         explicit IgnoreSelf(Entity* entity) { slot = entity; }
         ~IgnoreSelf() { slot = previous; }
-    } ignore(self);
+    } ignore(ownVehicle ? ownVehicle : ped);
 
     Collision hit;
     Entity* entity = nullptr;
-    if (!Trace(ray.origin, ray.origin + ray.direction * depth, hit, entity, true) || !entity) return {};
+    if (!Trace(ray.origin, ray.origin + ray.direction * depth, hit, entity, true) || !entity) return;
 
     auto* vehicle = (Field<std::uint8_t>(entity, 0x36) & 7) == 2 ? entity : nullptr;
-    if (!vehicle && hit.normal.z >= 0.5f) return {hit.point, hit.normal, nullptr, true};
+    target.point = hit.point;
+    target.normal = hit.normal;
+    target.vehicle = vehicle;
+    if (hit.normal.z >= 0.5f && (!vehicle || !ownVehicle)) {
+        target.landing = Landing::Direct;
+        return;
+    }
 
-    auto probe = hit.point;
+    Vec2 probe;
     if (vehicle) {
         const auto center = Position(vehicle);
-        auto away = Vec3{hit.normal.x, hit.normal.y, 0.0f};
-        if (Dot(away, away) < 0.1f)
-            away = {ray.origin.x - center.x, ray.origin.y - center.y, 0.0f};
-        const auto length = Sqrt(Dot(away, away));
-        if (!(length > 0.01f)) return {hit.point, hit.normal, vehicle, false};
+        Vec2 away{hit.normal.x, hit.normal.y};
+        if (away.x * away.x + away.y * away.y < 0.1f)
+            away = {ray.origin.x - center.x, ray.origin.y - center.y};
+        const auto length = Sqrt(away.x * away.x + away.y * away.y);
+        if (!(length > 0.01f)) return;
         const auto clearance = ownVehicle ? CollisionRadius(ownVehicle) : 0.45f;
-        probe = center + away * ((CollisionRadius(vehicle) + clearance) / length);
+        const auto offset = (CollisionRadius(vehicle) + clearance) / length;
+        probe = {center.x + away.x * offset, center.y + away.y * offset};
     } else {
-        probe = probe - hit.normal * 0.1f;
+        probe = {hit.point.x - hit.normal.x * 0.1f, hit.point.y - hit.normal.y * 0.1f};
     }
     const Vec3 from{probe.x, probe.y, hit.point.z + (vehicle ? 1.0f : 300.0f)};
     const Vec3 to{probe.x, probe.y, hit.point.z - (vehicle ? 12.0f : 0.35f)};
-    Collision below;
-    if (Trace(from, to, below, entity, false) && below.normal.z >= 0.5f)
-        return {below.point, below.normal, vehicle, true};
-
-    return {hit.point, hit.normal, vehicle, false};
+    if (Trace(from, to, hit, entity, false) && hit.normal.z >= 0.5f) {
+        target.point = hit.point;
+        target.normal = hit.normal;
+        target.landing = Landing::Probed;
+    }
 }
 
-Seat AvailableSeat(Entity* vehicle) {
-    if (!vehicle || Field<float>(vehicle, 0x4C0) <= 0.0f) return {};
-    if (!Driver(vehicle)) return {-1, true};
+int AvailableSeat(Entity* vehicle) {
+    if (!vehicle || Field<float>(vehicle, 0x4C0) <= 0.0f) return kNoSeat;
+    if (!Driver(vehicle)) return kDriverSeat;
     const auto capacity = Field<std::uint8_t>(vehicle, 0x488);
     const auto& passengers = Field<Entity*[8]>(vehicle, 0x464);
     for (int i = 0; i < capacity && i < 8; ++i) {
         if (passengers[i]) continue;
         // Buses assign their first free passenger slot inside the entry task.
-        if (Field<std::uint8_t>(vehicle, 0x429) & 2) return {8, false};
+        if (Field<std::uint8_t>(vehicle, 0x429) & 2) return 8;
         const auto door = Call<0x64F190, int>(vehicle, i);
-        if (door >= 0 && Call<0x64F1E0, int>(vehicle, door) == i) return {door, false};
+        if (door >= 0 && Call<0x64F1E0, int>(vehicle, door) == i) return door;
     }
-    return {};
+    return kNoSeat;
 }
 
 bool LeaveVehicle(Entity* ped, Entity* vehicle) {
@@ -164,7 +173,7 @@ bool LeaveVehicle(Entity* ped, Entity* vehicle) {
     return !PlayerVehicle();
 }
 
-bool EnterVehicle(Entity* ped, Entity* vehicle, Seat seat) {
+bool EnterVehicle(Entity* ped, Entity* vehicle, int door) {
     auto* intelligence = Field<void*>(ped, 0x47C);
     if (!intelligence) return false;
     Method<0x601640>(intelligence, false);
@@ -172,13 +181,13 @@ bool EnterVehicle(Entity* ped, Entity* vehicle, Seat seat) {
 
     alignas(4) std::uint8_t task[0x20];
     bool entered;
-    if (seat.driver) {
+    if (door == kDriverSeat) {
         Method<0x6470E0>(task, vehicle, static_cast<void*>(nullptr));
         task[0x18] = 1;
         entered = Method<0x64B950, bool>(task, ped);
         Method<0x647170>(task);
     } else {
-        Method<0x646FE0>(task, vehicle, seat.door, static_cast<void*>(nullptr));
+        Method<0x646FE0>(task, vehicle, door, static_cast<void*>(nullptr));
         task[0x1C] = 1;
         entered = Method<0x64B5D0, bool>(task, ped);
         Method<0x647080>(task);
@@ -188,7 +197,7 @@ bool EnterVehicle(Entity* ped, Entity* vehicle, Seat seat) {
     return true;
 }
 
-void AlignRoadVehicle(Entity* vehicle, Vec3 up) {
+void AlignRoadVehicle(Entity* vehicle, const Vec3& up) {
     const auto appearance = Method<0x6D1080, int>(vehicle);
     auto* matrix = EntityMatrix(vehicle);
     if (!matrix || (appearance != 1 && appearance != 2)) return;
@@ -210,11 +219,11 @@ void AlignRoadVehicle(Entity* vehicle, Vec3 up) {
 
 bool Warp(Entity* ped, Entity* ownVehicle, const Target& target, bool wantsSeat) {
     if (wantsSeat && target.vehicle && target.vehicle != ownVehicle) {
-        const auto seat = AvailableSeat(target.vehicle);
-        if (seat && EnterVehicle(ped, target.vehicle, seat)) return true;
+        const auto door = AvailableSeat(target.vehicle);
+        if (door != kNoSeat && EnterVehicle(ped, target.vehicle, door)) return true;
         ownVehicle = PlayerVehicle();
     }
-    if (!target.ground || (ownVehicle && Driver(ownVehicle) != ped)) return false;
+    if (target.landing == Landing::None || (ownVehicle && Driver(ownVehicle) != ped)) return false;
 
     auto* entity = ownVehicle ? ownVehicle : ped;
     auto destination = target.point;
@@ -264,7 +273,11 @@ void __fastcall UpdateMouse(Pad* pad, void*) {
 
     auto* ped = GameplayOwnsMouse() && !Field<std::uint16_t>(pad, 0x10E) ? Player() : nullptr;
     if (!ped || !Method<0x5E0170, bool>(ped)) {
-        g_active = g_captureLeft = g_captureRight = g_captureMiddle = false;
+        g_active = false;
+        // Let menus use the mouse, but keep draining held gameplay buttons on resume.
+        g_captureLeft &= left;
+        g_captureRight &= right;
+        g_captureMiddle &= middle;
         return;
     }
     const bool wasActive = g_active;
@@ -283,7 +296,8 @@ void __fastcall UpdateMouse(Pad* pad, void*) {
         }
         if (click) {
             auto* vehicle = PlayerVehicle();
-            const auto target = Aim(Global<RwCamera*>(0xC1703C), g_cursor, vehicle ? vehicle : ped, vehicle);
+            Target target;
+            Aim(Global<RwCamera*>(0xC1703C), g_cursor, ped, vehicle, target);
             if (Warp(ped, vehicle, target, right)) g_active = false;
         }
     }
@@ -301,43 +315,45 @@ void Rectangle(float left, float top, float right, float bottom, const Color& co
     reinterpret_cast<DrawRectFn>(0x727B60)(Rect{left, bottom, right, top}, color);
 }
 
+void DrawSquare(float x, float y, float radius, const Color& color) {
+    Rectangle(x - radius, y - radius, x + radius, y + radius, color);
+}
+
 void DrawCross(float x, float y, float radius, float width, const Color& color) {
     Rectangle(x - radius, y - width, x + radius, y + width, color);
     Rectangle(x - width, y - radius, x + width, y + radius, color);
 }
 
-void DrawLabels(float x, float y, Vec2 size, float scale, const Color& color,
-                Vec3 point, Vec3 player, bool seat) {
+void DrawLabels(float x, float y, float width, float scale, const Color& color,
+                const Vec3& point, const Vec3& player, bool seat) {
     char distance[24];
     auto* label = distance + sizeof(distance);
     *--label = '\0';
     *--label = 'm';
     *--label = ' ';
     const auto delta = point - player;
-    const auto distanceCm = _mm_cvttss_si32(_mm_set_ss(Sqrt(Dot(delta, delta)) * 100.0f + 0.5f));
-    *--label = static_cast<char>('0' + distanceCm % 10);
-    *--label = static_cast<char>('0' + (distanceCm / 10) % 10);
+    auto digits = _mm_cvttss_si32(_mm_set_ss(Sqrt(Dot(delta, delta)) * 100.0f + 0.5f));
+    for (int digit = 0; digit < 2; ++digit) {
+        *--label = static_cast<char>('0' + digits % 10);
+        digits /= 10;
+    }
     *--label = '.';
-    auto meters = distanceCm / 100;
     do {
-        *--label = static_cast<char>('0' + meters % 10);
-        meters /= 10;
-    } while (meters);
+        *--label = static_cast<char>('0' + digits % 10);
+        digits /= 10;
+    } while (digits);
 
-    struct FontDetails { std::uint8_t bytes[0x40]; };
-    auto& details = Global<FontDetails>(0xC71A60);
-    const auto saved = details;
-    struct FontRenderState { std::uint8_t bytes[0x30]; };
-    auto& fontState = Global<FontRenderState>(0xC71AA0);
-    const auto savedFontState = fontState;
-    auto& extraSymbol = Global<std::uint8_t>(0xC71A54);
-    auto& newLine = Global<bool>(0xC71A55);
-    const auto savedSymbol = extraSymbol;
-    const auto savedNewLine = newLine;
+    // CFontDetails and CFontRenderState are contiguous in GTA 1.0 US.
+    struct FontState { std::uint8_t bytes[0x40 + 0x30]; };
+    auto& fontState = Global<FontState>(0xC71A60);
+    const auto saved = fontState;
+    struct FontFlags { std::uint8_t extraSymbol, newLine; };
+    auto& fontFlags = Global<FontFlags>(0xC71A54);
+    const auto savedFlags = fontFlags;
     Call<0x719380>(0.37f * scale, 0.75f * scale);
     Call<0x719420>(0.0f);
     Call<0x719490>(static_cast<short>(1));
-    Call<0x7194D0>(size.x);
+    Call<0x7194D0>(width);
     Call<0x719500>(255.0f);
     Call<0x719430>(color);
     Call<0x719510>(kShadow);
@@ -349,10 +365,8 @@ void DrawLabels(float x, float y, Vec2 size, float scale, const Color& color,
     Call<0x71A700>(x, y, static_cast<const char*>(label));
     if (seat) Call<0x71A700>(x, y + 18.0f * scale, "RMB + LMB: Enter vehicle");
     Call<0x71A210>();
-    details = saved;
-    fontState = savedFontState;
-    extraSymbol = savedSymbol;
-    newLine = savedNewLine;
+    fontState = saved;
+    fontFlags = savedFlags;
 }
 
 class OverlayRenderStates {
@@ -372,11 +386,10 @@ public:
         const auto get = Field<StateFn>(engine, 0x24);
         if (!get || !set_) return;
         for (unsigned i = 0; i < sizeof(kStates) / sizeof(*kStates); ++i) {
-             if (!get(kStates[i], &values_[i])) continue;
+            if (!get(kStates[i], &values_[i])) continue;
             saved_ |= 1u << i;
             if (kStates[i] == ZTest || kStates[i] == ZWrite) set_(kStates[i], nullptr);
         }
-
     }
 
     ~OverlayRenderStates() {
@@ -394,9 +407,10 @@ void DrawCursor(RwCamera* camera) {
     }
     auto* vehicle = PlayerVehicle();
     auto* self = vehicle ? vehicle : ped;
-    const auto target = Aim(camera, g_cursor, self, vehicle);
-    const bool seat = static_cast<bool>(AvailableSeat(target.vehicle));
-    const bool ground = target.ground && (!vehicle || Driver(vehicle) == ped);
+    Target target;
+    Aim(camera, g_cursor, ped, vehicle, target);
+    const bool seat = AvailableSeat(target.vehicle) != kNoSeat;
+    const bool ground = target.landing != Landing::None && (!vehicle || Driver(vehicle) == ped);
     const auto& color = seat && g_captureRight ? kVehicleColor : ground || seat ? kHitColor : kMissColor;
 
     const auto size = ScreenSize();
@@ -406,23 +420,26 @@ void DrawCursor(RwCamera* camera) {
     const auto y = Clamp(g_cursor.y * size.y, 1.0f, size.y - 1.0f);
 
     const OverlayRenderStates renderStates;
-    if (ground || seat) {
-        Vec3 screen;
-        float width, height;
-        using ProjectFn = bool (__cdecl*)(const Vec3&, Vec3*, float*, float*, bool, bool);
-        const auto marker = target.point + Vec3{0.0f, 0.0f, 0.2f};
-        if (ground && reinterpret_cast<ProjectFn>(0x70CE30)(marker, &screen, &width, &height, true, true)) {
-            const auto r = 3.0f * scale;
-            Rectangle(screen.x - r, screen.y - r, screen.x + r, screen.y + r, kShadow);
-            Rectangle(screen.x - r * 0.6f, screen.y - r * 0.6f, screen.x + r * 0.6f, screen.y + r * 0.6f, color);
-        }
-        DrawLabels(Clamp(x + 13.0f * scale, 0.0f, size.x - (seat ? 185.0f : 72.0f) * scale),
-                   Clamp(y + 5.0f * scale, 0.0f, size.y - (seat ? 41.0f : 23.0f) * scale),
-                   size, scale, color, seat && g_captureRight ? Position(target.vehicle) : target.point,
-                   Position(self), seat);
-    }
     DrawCross(x, y, 9.0f * scale, 2.0f * scale, kShadow);
     DrawCross(x, y, 8.0f * scale, 1.0f * scale, color);
+    if (ground) {
+        // Direct hits are already at the cursor. Only the fallback ray needs projection.
+        Vec3 screen{x, y, 0.0f};
+        float width, height;
+        using ProjectFn = bool (__cdecl*)(const Vec3&, Vec3*, float*, float*, bool, bool);
+        if (target.landing == Landing::Direct
+                || reinterpret_cast<ProjectFn>(0x70CE30)(target.point, &screen, &width, &height, true, true)) {
+            const auto r = 3.0f * scale;
+            DrawSquare(screen.x, screen.y, r, kShadow);
+            DrawSquare(screen.x, screen.y, r * 0.6f, color);
+        }
+    }
+    if (ground || seat) {
+        DrawLabels(Clamp(x + 13.0f * scale, 0.0f, size.x - (seat ? 185.0f : 72.0f) * scale),
+                   Clamp(y + 5.0f * scale, 0.0f, size.y - (seat ? 41.0f : 23.0f) * scale),
+                   size.x, scale, color, seat && g_captureRight ? Position(target.vehicle) : target.point,
+                   Position(self), seat);
+    }
 }
 
 RwCamera* __cdecl EndFrame(RwCamera* camera) {
