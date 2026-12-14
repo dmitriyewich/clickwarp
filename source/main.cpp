@@ -69,7 +69,8 @@ bool GameplayOwnsMouse() {
     const auto window = Global<HWND>(0xC8CF88);
     return Global<int>(0xC8D4C0) == 9
         && !Global<bool>(0xBA67A4) && !Global<bool>(0xB7CB49) && !Global<bool>(0xB7CB48)
-        && !Global<bool>(0xB5F851) && !Global<std::int16_t>(0xB72EC8)
+        && !Global<bool>(0xB5F851) && !Global<bool>(0xB5F852)
+        && Global<std::uint8_t>(0xA43088) != 1 && !Global<std::int16_t>(0xB72EC8)
         && Global<std::uint8_t>(0x541DF5) != 0x90
         && !(Global<std::uint8_t>(0x6194A0) == 0xC3 && GetModuleHandleW(L"samp.dll"))
         && window && window == GetForegroundWindow() && !IsIconic(window);
@@ -91,9 +92,18 @@ bool CameraRay(RwCamera* camera, const Vec2& cursor, Ray& ray, float& depth) {
     return depth > 0.0f && view.x > 0.0f && view.y > 0.0f;
 }
 
-float CollisionRadius(Entity* entity) {
-    const auto* model = Method<0x535300, void*>(entity);
-    return model ? Clamp(Field<float>(model, 0x24), 0.6f, 20.0f) : 1.0f;
+struct BoundSphere {
+    Vec3 center;
+    float radius;
+};
+
+const BoundSphere* CollisionSphere(Entity* vehicle) {
+    const auto* model = Method<0x535300, const void*>(vehicle);
+    return model ? &Field<BoundSphere>(model, 0x18) : nullptr;
+}
+
+float CollisionRadius(const BoundSphere* sphere) {
+    return sphere ? Clamp(sphere->radius, 0.6f, 20.0f) : 1.0f;
 }
 
 void Aim(RwCamera* camera, const Vec2& cursor, Entity* ped, Entity* ownVehicle, Target& target) {
@@ -119,32 +129,52 @@ void Aim(RwCamera* camera, const Vec2& cursor, Entity* ped, Entity* ownVehicle, 
     target.point = hit.point;
     target.normal = hit.normal;
     target.vehicle = vehicle;
-    if (hit.normal.z >= 0.5f && (!vehicle || !ownVehicle)) {
+    const bool direct = hit.normal.z >= 0.5f;
+    if (direct && !vehicle) {
         target.landing = Landing::Direct;
         return;
     }
 
-    Vec2 probe;
+    Vec3 from, to;
     if (vehicle) {
-        const auto center = Position(vehicle);
-        Vec2 away{hit.normal.x, hit.normal.y};
-        if (away.x * away.x + away.y * away.y < 0.1f)
-            away = {ray.origin.x - center.x, ray.origin.y - center.y};
-        const auto length = Sqrt(away.x * away.x + away.y * away.y);
-        if (!(length > 0.01f)) return;
-        const auto clearance = ownVehicle ? CollisionRadius(ownVehicle) : 0.45f;
-        const auto offset = (CollisionRadius(vehicle) + clearance) / length;
-        probe = {center.x + away.x * offset, center.y + away.y * offset};
+        const auto* sphere = CollisionSphere(vehicle);
+        const auto radius = CollisionRadius(sphere);
+        auto center = Position(vehicle);
+        if (const auto* matrix = EntityMatrix(vehicle); sphere && matrix) {
+            center = center + matrix->right * sphere->center.x + matrix->forward * sphere->center.y
+                      + matrix->up * sphere->center.z;
+        }
+        // A fixed query on the same body keeps the landing point stable across panels.
+        const Vec3 extent{0.0f, 0.0f, radius + 0.1f};
+        if (Trace(center + extent, center - extent, hit, entity, true)
+                && entity == vehicle && hit.normal.z >= 0.5f) {
+            target = {hit.point, hit.normal, vehicle, Landing::Probed};
+            return;
+        }
+        if (direct) {
+            target.landing = Landing::Direct;
+            return;
+        }
+
+        auto away = ray.origin - center;
+        away.z = 0.0f;
+        auto length = Sqrt(Dot(away, away));
+        if (length <= 0.01f) {
+            away.x = 1.0f;
+            away.y = 0.0f;
+            length = 1.0f;
+        }
+        const auto clearance = ownVehicle ? CollisionRadius(CollisionSphere(ownVehicle)) : 0.45f;
+        const auto probe = center + away * ((radius + clearance) / length);
+        from = {probe.x, probe.y, probe.z + 1.0f};
+        to = {probe.x, probe.y, probe.z - 12.0f};
     } else {
-        probe = {hit.point.x - hit.normal.x * 0.1f, hit.point.y - hit.normal.y * 0.1f};
+        const auto probe = target.point - target.normal * 0.1f;
+        from = {probe.x, probe.y, target.point.z + 300.0f};
+        to = {probe.x, probe.y, target.point.z - 0.35f};
     }
-    const Vec3 from{probe.x, probe.y, hit.point.z + (vehicle ? 1.0f : 300.0f)};
-    const Vec3 to{probe.x, probe.y, hit.point.z - (vehicle ? 12.0f : 0.35f)};
-    if (Trace(from, to, hit, entity, false) && hit.normal.z >= 0.5f) {
-        target.point = hit.point;
-        target.normal = hit.normal;
-        target.landing = Landing::Probed;
-    }
+    if (Trace(from, to, hit, entity, false) && hit.normal.z >= 0.5f)
+        target = {hit.point, hit.normal, vehicle, Landing::Probed};
 }
 
 int AvailableSeat(Entity* vehicle) {
@@ -202,10 +232,15 @@ void AlignRoadVehicle(Entity* vehicle, const Vec3& up) {
     auto* matrix = EntityMatrix(vehicle);
     if (!matrix || (appearance != 1 && appearance != 2)) return;
 
-    const auto right = Cross(matrix->forward, up);
-    const auto length = Sqrt(Dot(right, right));
-    if (!(length > 0.01f)) return;
-    const auto unitRight = right * (1.0f / length);
+    auto right = Cross(matrix->forward, up);
+    auto lengthSquared = Dot(right, right);
+    if (!(lengthSquared > 0.0001f)) {
+        // At a vertical pitch, preserve the lateral axis in the landing plane.
+        right = matrix->right - up * Dot(matrix->right, up);
+        lengthSquared = Dot(right, right);
+        if (!(lengthSquared > 0.0001f)) return;
+    }
+    const auto unitRight = right * (1.0f / Sqrt(lengthSquared));
     const auto forward = Cross(up, unitRight);
 
     Call<0x563280>(vehicle); // Remove using the old bounds before changing the basis.
@@ -223,7 +258,7 @@ bool Warp(Entity* ped, Entity* ownVehicle, const Target& target, bool wantsSeat)
         if (door != kNoSeat && EnterVehicle(ped, target.vehicle, door)) return true;
         ownVehicle = PlayerVehicle();
     }
-    if (target.landing == Landing::None || (ownVehicle && Driver(ownVehicle) != ped)) return false;
+    if (target.landing == Landing::None) return false;
 
     auto* entity = ownVehicle ? ownVehicle : ped;
     auto destination = target.point;
@@ -271,16 +306,16 @@ void __fastcall UpdateMouse(Pad* pad, void*) {
     // Outside selection, only drain a captured button until its physical release.
     if (!g_active && !toggle && !g_captureLeft && !g_captureRight && !g_captureMiddle) return;
 
+    const bool wasActive = g_active;
     auto* ped = GameplayOwnsMouse() && !Field<std::uint16_t>(pad, 0x10E) ? Player() : nullptr;
     if (!ped || !Method<0x5E0170, bool>(ped)) {
+        // Pass menu input through and drain buttons held across the transition on resume.
+        g_captureLeft = left && (g_captureLeft || wasActive);
+        g_captureRight = right && (g_captureRight || wasActive);
+        g_captureMiddle = middle && (g_captureMiddle || wasActive);
         g_active = false;
-        // Let menus use the mouse, but keep draining held gameplay buttons on resume.
-        g_captureLeft &= left;
-        g_captureRight &= right;
-        g_captureMiddle &= middle;
         return;
     }
-    const bool wasActive = g_active;
     if (toggle) {
         g_active = !g_active;
         if (g_active) g_cursor = {0.5f, 0.5f};
@@ -399,6 +434,16 @@ public:
     }
 };
 
+bool ProjectLanding(RwCamera* camera, const Vec3& point, const Vec2& size, Vec2& pixel) {
+    // RenderWare builds this normalized projection in CameraBeginUpdate, including view offsets.
+    const auto& view = Field<RwMatrix>(camera, 0x20);
+    const auto projected = view.right * point.x + view.up * point.y + view.at * point.z + view.position;
+    if (!(projected.z > Field<float>(camera, 0x80) && projected.z < Field<float>(camera, 0x84))) return false;
+    const auto depthScale = 1.0f / projected.z;
+    pixel = {projected.x * depthScale * size.x, projected.y * depthScale * size.y};
+    return pixel.x >= 0.0f && pixel.x <= size.x && pixel.y >= 0.0f && pixel.y <= size.y;
+}
+
 void DrawCursor(RwCamera* camera) {
     auto* ped = GameplayOwnsMouse() ? Player() : nullptr;
     if (!ped) {
@@ -410,7 +455,7 @@ void DrawCursor(RwCamera* camera) {
     Target target;
     Aim(camera, g_cursor, ped, vehicle, target);
     const bool seat = AvailableSeat(target.vehicle) != kNoSeat;
-    const bool ground = target.landing != Landing::None && (!vehicle || Driver(vehicle) == ped);
+    const bool ground = target.landing != Landing::None;
     const auto& color = seat && g_captureRight ? kVehicleColor : ground || seat ? kHitColor : kMissColor;
 
     const auto size = ScreenSize();
@@ -423,12 +468,9 @@ void DrawCursor(RwCamera* camera) {
     DrawCross(x, y, 9.0f * scale, 2.0f * scale, kShadow);
     DrawCross(x, y, 8.0f * scale, 1.0f * scale, color);
     if (ground) {
-        // Direct hits are already at the cursor. Only the fallback ray needs projection.
-        Vec3 screen{x, y, 0.0f};
-        float width, height;
-        using ProjectFn = bool (__cdecl*)(const Vec3&, Vec3*, float*, float*, bool, bool);
-        if (target.landing == Landing::Direct
-                || reinterpret_cast<ProjectFn>(0x70CE30)(target.point, &screen, &width, &height, true, true)) {
+        // Direct hits are already at the cursor. Project any separately resolved landing point.
+        Vec2 screen{x, y};
+        if (target.landing == Landing::Direct || ProjectLanding(camera, target.point, size, screen)) {
             const auto r = 3.0f * scale;
             DrawSquare(screen.x, screen.y, r, kShadow);
             DrawSquare(screen.x, screen.y, r * 0.6f, color);
